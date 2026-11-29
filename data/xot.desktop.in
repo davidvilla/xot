@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=xot
+Comment=Captura una región de la pantalla desde el área de notificaciones
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=Utility;Graphics;
+X-GNOME-Autostart-enabled=true
