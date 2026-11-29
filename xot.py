@@ -593,6 +593,7 @@ class XotApp(Gtk.Application):
         self.notify = None
         self.activated = False
         self.last_capture = None
+        self.notifications = set()
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -713,17 +714,24 @@ class XotApp(Gtk.Application):
             return
         self.last_capture = path
         self.message("Captura guardada y copiada al portapapeles",
-                     str(path), str(path))
+                     str(path), str(path), on_click=self.open_dir)
 
-    def message(self, summary, body="", icon=None):
+    def message(self, summary, body="", icon=None, on_click=None):
         print(f"xot: {summary} {body}".strip())
-        if self.notify:
-            n = self.notify.Notification.new(summary, body,
-                                              icon or icon_ref())
-            try:
-                n.show()
-            except GLib.Error:
-                pass
+        if not self.notify:
+            return
+        n = self.notify.Notification.new(summary, body, icon or icon_ref())
+        if on_click:
+            # "default" is the action run when the notification is clicked
+            n.add_action("default", "Mostrar en la carpeta",
+                         lambda *_: on_click())
+            # keep it alive until closed, or the action is never delivered
+            self.notifications.add(n)
+            n.connect("closed", self.notifications.discard)
+        try:
+            n.show()
+        except GLib.Error:
+            self.notifications.discard(n)
 
 
 def detach(argv):
