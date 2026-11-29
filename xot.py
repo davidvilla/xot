@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""xot: tray icon to capture a screen region (X11, GNOME/Cinnamon).
+"""xot: tray icon to capture a screen region (GNOME/Cinnamon, X11/Wayland).
 
-Click the tray icon, drag to select a region, adjust it with the mouse
-(move it or drag its handles) and press ENTER. The capture is saved as PNG
-in the pictures directory and copied to the clipboard. ESC cancels.
+Click the tray icon and choose "Capturar región" (or middle-click it), drag
+to select a region, adjust it with the mouse (move it or drag its handles)
+and press ENTER. The capture is saved as PNG in the pictures directory and
+copied to the clipboard. ESC cancels.
 
-Running `xot.py` again while it is running triggers a new capture, so it
-can be bound to a keyboard shortcut.
+Running `xot` again while it is running triggers a new capture, so it can
+be bound to a keyboard shortcut.
+
+On X11 the screen is read directly from the root window. On Wayland it is
+requested from the xdg-desktop-portal Screenshot interface.
 """
 
 import configparser
 import os
+import re
+import secrets
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -24,12 +31,25 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "org.xot.Xot"
 APP_NAME = "xot"
+ICON_NAME = "xot"
 HERE = Path(__file__).resolve().parent
-ICON_FILE = HERE / "data" / "xot.svg"
+# running from a source checkout: use the icon in ./data
+LOCAL_ICON_DIR = HERE / "data"
+LOCAL_ICON = LOCAL_ICON_DIR / f"{ICON_NAME}.svg"
 CONFIG_FILE = Path(GLib.get_user_config_dir()) / "xot" / "config.ini"
 
-HANDLE = 8          # handle half-size, in logical pixels
+HANDLE = 8          # handle size, in logical pixels
 MIN_SIZE = 2        # minimum selection side to allow a capture
+
+
+def icon_ref():
+    """Icon file path when running from source, else the themed name."""
+    return str(LOCAL_ICON) if LOCAL_ICON.exists() else ICON_NAME
+
+
+def is_wayland_session():
+    return os.environ.get("XDG_SESSION_TYPE") == "wayland" \
+        or "WaylandDisplay" in type(Gdk.Display.get_default()).__name__
 
 
 # ---------------------------------------------------------------- config
@@ -120,7 +140,80 @@ def handle_positions(r):
     }
 
 
-# ---------------------------------------------------------------- overlay
+def desktop_layout():
+    """Monitor geometries in logical pixels, relative to the top-left
+    corner of the whole desktop, plus the desktop size."""
+    display = Gdk.Display.get_default()
+    geoms = [display.get_monitor(i).get_geometry()
+             for i in range(display.get_n_monitors())]
+    x0 = min(g.x for g in geoms)
+    y0 = min(g.y for g in geoms)
+    W = max(g.x + g.width for g in geoms) - x0
+    H = max(g.y + g.height for g in geoms) - y0
+    monitors = [(i, Rect(g.x - x0, g.y - y0, g.width, g.height))
+                for i, g in enumerate(geoms)]
+    return monitors, W, H
+
+
+# ---------------------------------------------------------------- screen
+
+def grab_x11():
+    root = Gdk.get_default_root_window()
+    return Gdk.pixbuf_get_from_window(
+        root, 0, 0, root.get_width(), root.get_height())
+
+
+def grab_portal(callback):
+    """Ask xdg-desktop-portal for a full screenshot.
+    Calls callback(pixbuf or None, error message or None)."""
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    token = "xot" + secrets.token_hex(6)
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+
+    def on_response(_conn, _sender, _path, _iface, _signal, params):
+        bus.signal_unsubscribe(sub)
+        response, results = params.unpack()
+        if response != 0:
+            callback(None, None if response == 1 else "el portal lo rechazó")
+            return
+        gfile = Gio.File.new_for_uri(results["uri"])
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file(gfile.get_path())
+        except GLib.Error as e:
+            callback(None, e.message)
+            return
+        finally:
+            # the portal leaves the full screenshot as a file: drop it
+            try:
+                gfile.delete(None)
+            except GLib.Error:
+                pass
+        callback(pixbuf, None)
+
+    sub = bus.signal_subscribe(
+        "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
+        "Response", path, None, Gio.DBusSignalFlags.NO_MATCH_RULE,
+        on_response)
+    options = {"handle_token": GLib.Variant("s", token),
+               "interactive": GLib.Variant("b", False)}
+
+    def on_called(conn, res):
+        try:
+            conn.call_finish(res)
+        except GLib.Error as e:
+            bus.signal_unsubscribe(sub)
+            callback(None, e.message)
+
+    bus.call("org.freedesktop.portal.Desktop",
+             "/org/freedesktop/portal/desktop",
+             "org.freedesktop.portal.Screenshot", "Screenshot",
+             GLib.Variant("(sa{sv})", ("", options)),
+             GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, -1, None,
+             on_called)
+
+
+# ---------------------------------------------------------------- selection
 
 def make_cursor(name):
     display = Gdk.Display.get_default()
@@ -130,130 +223,38 @@ def make_cursor(name):
         return Gdk.Cursor.new_for_display(display, Gdk.CursorType.CROSSHAIR)
 
 
-class SelectionOverlay(Gtk.Window):
-    """Full-screen window showing a frozen screenshot with a selection."""
+class Selector:
+    """Selection state over a frozen screenshot of the whole desktop.
 
-    def __init__(self, shot, scale, on_done):
-        super().__init__(type=Gtk.WindowType.POPUP)
-        self.shot = shot            # GdkPixbuf of the whole screen
-        self.scale = scale          # device pixels per logical pixel
-        self.on_done = on_done      # callback(pixbuf or None)
-        self.sel = None             # Rect in logical coords
-        self.mode = None            # "new", "move", or a handle name
+    Coordinates are logical pixels relative to the desktop's top-left
+    corner. One OverlayWindow per monitor (Wayland) or a single one
+    covering the whole desktop (X11) show it and forward input here."""
+
+    def __init__(self, shot, W, H, on_done):
+        self.shot = shot
+        self.W, self.H = W, H
+        self.scale = shot.get_width() / W   # device px per logical px
+        self.on_done = on_done              # callback(pixbuf or None)
+        self.sel = None
+        self.mode = None                    # "new", "move" or a handle name
         self.press = (0, 0)
         self.orig = None
-        self.seat = None
-        self.grab_tries = 0
-
-        screen = Gdk.Screen.get_default()
-        root = screen.get_root_window()
-        self.W, self.H = root.get_width(), root.get_height()
-        self.move(0, 0)
-        self.set_size_request(self.W, self.H)
-        self.set_app_paintable(True)
-
-        self.area = Gtk.DrawingArea()
-        self.area.set_can_focus(True)
-        self.area.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-            | Gdk.EventMask.KEY_PRESS_MASK
-        )
-        self.area.connect("draw", self.on_draw)
-        self.area.connect("button-press-event", self.on_press)
-        self.area.connect("button-release-event", self.on_release)
-        self.area.connect("motion-notify-event", self.on_motion)
-        self.connect("key-press-event", self.on_key)
-        self.connect("map-event", self.on_map)
-        self.add(self.area)
-
+        self.windows = []
         names = {name: cur for name, (_, _, cur) in HANDLES.items()}
         names.update(move="move", new="crosshair")
         self.cursors = {name: make_cursor(cur) for name, cur in names.items()}
 
-    # -- grab ----------------------------------------------------------
-
-    def on_map(self, *_):
-        GLib.idle_add(self.grab)
-
-    def grab(self):
-        gdkwin = self.get_window()
-        gdkwin.set_cursor(self.cursors["new"])
-        self.seat = Gdk.Display.get_default().get_default_seat()
-        status = self.seat.grab(
-            gdkwin, Gdk.SeatCapabilities.ALL, True,
-            self.cursors["new"], None, None, None)
-        if status != Gdk.GrabStatus.SUCCESS and self.grab_tries < 20:
-            self.grab_tries += 1
-            GLib.timeout_add(50, self.grab)
-            return False
-        self.area.grab_focus()
-        return False
+    def redraw(self):
+        for w in self.windows:
+            w.area.queue_draw()
 
     def finish(self, pixbuf):
-        if self.seat:
-            self.seat.ungrab()
-        self.destroy()
+        # deliver before destroying the windows: on Wayland the clipboard
+        # can only be set while we still have keyboard focus
         self.on_done(pixbuf)
-
-    # -- drawing -------------------------------------------------------
-
-    def on_draw(self, _widget, cr):
-        cr.save()
-        cr.scale(1 / self.scale, 1 / self.scale)
-        Gdk.cairo_set_source_pixbuf(cr, self.shot, 0, 0)
-        cr.paint()
-        cr.restore()
-
-        # dim everything outside the selection
-        cr.set_source_rgba(0, 0, 0, 0.45)
-        cr.rectangle(0, 0, self.W, self.H)
-        if self.sel:
-            cr.rectangle(self.sel.x, self.sel.y, self.sel.w, self.sel.h)
-        cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)   # selection is a hole
-        cr.fill()
-
-        if not self.sel:
-            self.draw_hint(cr, "Arrastra para seleccionar · ESC cancela",
-                           self.W / 2, self.H / 2, center=True)
-            return
-
-        s = self.sel
-        cr.set_line_width(1)
-        cr.set_source_rgb(0.21, 0.52, 0.89)
-        cr.rectangle(s.x + 0.5, s.y + 0.5, s.w - 1, s.h - 1)
-        cr.stroke()
-
-        for hx, hy in handle_positions(s).values():
-            cr.rectangle(hx - HANDLE / 2, hy - HANDLE / 2, HANDLE, HANDLE)
-            cr.set_source_rgb(1, 1, 1)
-            cr.fill_preserve()
-            cr.set_source_rgb(0.21, 0.52, 0.89)
-            cr.stroke()
-
-        pw, ph = round(s.w * self.scale), round(s.h * self.scale)
-        label = f"{pw} × {ph}   ENTER captura · ESC cancela"
-        ty = s.y - 10 if s.y > 30 else s.y + s.h + 22
-        if ty > self.H - 5:
-            ty = s.y + 22
-        self.draw_hint(cr, label, s.x, ty)
-
-    def draw_hint(self, cr, text, x, y, center=False):
-        cr.select_font_face("Sans", 0, 1)
-        cr.set_font_size(13)
-        ext = cr.text_extents(text)
-        if center:
-            x -= ext.width / 2
-        x = max(4, min(x, self.W - ext.width - 12))
-        cr.set_source_rgba(0, 0, 0, 0.75)
-        cr.rectangle(x - 6, y - ext.height - 6, ext.width + 12, ext.height + 12)
-        cr.fill()
-        cr.set_source_rgb(1, 1, 1)
-        cr.move_to(x, y)
-        cr.show_text(text)
-
-    # -- mouse ---------------------------------------------------------
+        for w in self.windows:
+            w.close_overlay()
+        self.windows = []
 
     def hit(self, x, y):
         if not self.sel:
@@ -265,29 +266,29 @@ class SelectionOverlay(Gtk.Window):
             return "move"
         return "new"
 
-    def on_press(self, _w, ev):
-        if ev.button == 3:
+    # -- input (global coordinates) ------------------------------------
+
+    def press_at(self, x, y, button, double):
+        if button == 3:
             self.finish(None)
-            return True
-        if ev.button != 1:
-            return False
-        if ev.type == Gdk.EventType._2BUTTON_PRESS and self.sel \
-                and self.sel.contains(ev.x, ev.y):
+            return
+        if button != 1:
+            return
+        if double and self.sel and self.sel.contains(x, y):
             self.capture()
-            return True
-        self.mode = self.hit(ev.x, ev.y)
-        self.press = (ev.x, ev.y)
+            return
+        self.mode = self.hit(x, y)
+        self.press = (x, y)
         self.orig = self.sel.copy() if self.sel else None
         if self.mode == "new":
-            self.sel = Rect(ev.x, ev.y, 0, 0)
-        return True
+            self.sel = Rect(x, y, 0, 0)
 
-    def on_motion(self, _w, ev):
-        x = max(0, min(ev.x, self.W))
-        y = max(0, min(ev.y, self.H))
+    def motion_at(self, x, y):
+        """Returns the cursor name to show."""
+        x = max(0, min(x, self.W))
+        y = max(0, min(y, self.H))
         if self.mode is None:
-            self.get_window().set_cursor(self.cursors[self.hit(x, y)])
-            return True
+            return self.hit(x, y)
 
         dx, dy = x - self.press[0], y - self.press[1]
         if self.mode == "new":
@@ -308,39 +309,34 @@ class SelectionOverlay(Gtk.Window):
             elif vedge == "b":
                 y1 += dy
             self.sel = Rect.from_points(x0, y0, x1, y1)
-        self.area.queue_draw()
-        return True
+        self.redraw()
+        return self.mode
 
-    def on_release(self, _w, ev):
-        if ev.button == 1:
+    def release(self, button):
+        if button == 1:
             self.mode = None
             if self.sel and self.sel.empty:
                 self.sel = None
-            self.area.queue_draw()
-        return True
+            self.redraw()
 
-    # -- keyboard ------------------------------------------------------
-
-    def on_key(self, _w, ev):
-        key = ev.keyval
-        if key == Gdk.KEY_Escape:
+    def key(self, keyval, state):
+        if keyval == Gdk.KEY_Escape:
             self.finish(None)
-        elif key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+        elif keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.capture()
-        elif self.sel and key in (Gdk.KEY_Left, Gdk.KEY_Right,
-                                  Gdk.KEY_Up, Gdk.KEY_Down):
-            step = 10 if ev.state & Gdk.ModifierType.CONTROL_MASK else 1
-            dx = {Gdk.KEY_Left: -step, Gdk.KEY_Right: step}.get(key, 0)
-            dy = {Gdk.KEY_Up: -step, Gdk.KEY_Down: step}.get(key, 0)
-            if ev.state & Gdk.ModifierType.SHIFT_MASK:   # resize
+        elif self.sel and keyval in (Gdk.KEY_Left, Gdk.KEY_Right,
+                                     Gdk.KEY_Up, Gdk.KEY_Down):
+            step = 10 if state & Gdk.ModifierType.CONTROL_MASK else 1
+            dx = {Gdk.KEY_Left: -step, Gdk.KEY_Right: step}.get(keyval, 0)
+            dy = {Gdk.KEY_Up: -step, Gdk.KEY_Down: step}.get(keyval, 0)
+            if state & Gdk.ModifierType.SHIFT_MASK:      # resize
                 self.sel.w = max(MIN_SIZE, self.sel.w + dx)
                 self.sel.h = max(MIN_SIZE, self.sel.h + dy)
             else:                                        # move
                 self.sel.x += dx
                 self.sel.y += dy
             self.sel.clamp(self.W, self.H)
-            self.area.queue_draw()
-        return True
+            self.redraw()
 
     def capture(self):
         if not self.sel or self.sel.empty:
@@ -353,12 +349,158 @@ class SelectionOverlay(Gtk.Window):
         crop = self.shot.new_subpixbuf(px, py, pw, ph).copy()
         self.finish(crop)
 
+    # -- drawing -------------------------------------------------------
+
+    def draw(self, cr, view):
+        """Draw onto a window showing the desktop area `view` (Rect)."""
+        cr.translate(-view.x, -view.y)
+        cr.save()
+        cr.scale(1 / self.scale, 1 / self.scale)
+        Gdk.cairo_set_source_pixbuf(cr, self.shot, 0, 0)
+        cr.paint()
+        cr.restore()
+
+        # dim everything outside the selection
+        cr.set_source_rgba(0, 0, 0, 0.45)
+        cr.rectangle(view.x, view.y, view.w, view.h)
+        if self.sel:
+            cr.rectangle(self.sel.x, self.sel.y, self.sel.w, self.sel.h)
+        cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)   # selection is a hole
+        cr.fill()
+
+        if not self.sel:
+            self.draw_hint(cr, view, "Arrastra para seleccionar · ESC cancela",
+                           view.x + view.w / 2, view.y + view.h / 2,
+                           center=True)
+            return
+
+        s = self.sel
+        cr.set_line_width(1)
+        cr.set_source_rgb(0.21, 0.52, 0.89)
+        cr.rectangle(s.x + 0.5, s.y + 0.5, s.w - 1, s.h - 1)
+        cr.stroke()
+
+        for hx, hy in handle_positions(s).values():
+            cr.rectangle(hx - HANDLE / 2, hy - HANDLE / 2, HANDLE, HANDLE)
+            cr.set_source_rgb(1, 1, 1)
+            cr.fill_preserve()
+            cr.set_source_rgb(0.21, 0.52, 0.89)
+            cr.stroke()
+
+        pw, ph = round(s.w * self.scale), round(s.h * self.scale)
+        label = f"{pw} × {ph}   ENTER captura · ESC cancela"
+        ty = s.y - 10 if s.y > 30 else s.y + s.h + 22
+        if ty > self.H - 5:
+            ty = s.y + 22
+        self.draw_hint(cr, view, label, s.x, ty)
+
+    def draw_hint(self, cr, view, text, x, y, center=False):
+        cr.select_font_face("Sans", 0, 1)
+        cr.set_font_size(13)
+        ext = cr.text_extents(text)
+        if center:
+            x -= ext.width / 2
+        x = max(view.x + 4, min(x, view.x + view.w - ext.width - 12))
+        cr.set_source_rgba(0, 0, 0, 0.75)
+        cr.rectangle(x - 6, y - ext.height - 6, ext.width + 12, ext.height + 12)
+        cr.fill()
+        cr.set_source_rgb(1, 1, 1)
+        cr.move_to(x, y)
+        cr.show_text(text)
+
+
+class OverlayWindow(Gtk.Window):
+    """Shows the part `view` of the desktop and forwards input to the
+    selector. On X11 it is an override-redirect popup with an input grab;
+    on Wayland a fullscreen toplevel on monitor `monitor`."""
+
+    def __init__(self, selector, view, monitor=None):
+        wayland = monitor is not None
+        super().__init__(type=Gtk.WindowType.TOPLEVEL if wayland
+                         else Gtk.WindowType.POPUP)
+        self.selector = selector
+        self.view = view
+        self.seat = None
+        self.grab_tries = 0
+        self.set_app_paintable(True)
+
+        if wayland:
+            self.set_decorated(False)
+            self.set_skip_taskbar_hint(True)
+            self.fullscreen_on_monitor(Gdk.Screen.get_default(), monitor)
+        else:
+            self.move(view.x, view.y)
+            self.set_size_request(view.w, view.h)
+            self.connect("map-event", lambda *_: GLib.idle_add(self.grab))
+
+        self.area = Gtk.DrawingArea()
+        self.area.set_can_focus(True)
+        self.area.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.KEY_PRESS_MASK
+        )
+        self.area.connect("draw", lambda _w, cr: selector.draw(cr, self.view))
+        self.area.connect("button-press-event", self.on_press)
+        self.area.connect("button-release-event", self.on_release)
+        self.area.connect("motion-notify-event", self.on_motion)
+        self.area.connect("realize", lambda w: w.get_window().set_cursor(
+            selector.cursors["new"]))
+        self.connect("key-press-event", self.on_key)
+        self.add(self.area)
+
+    def grab(self):
+        self.seat = Gdk.Display.get_default().get_default_seat()
+        status = self.seat.grab(
+            self.get_window(), Gdk.SeatCapabilities.ALL, True,
+            self.selector.cursors["new"], None, None, None)
+        if status != Gdk.GrabStatus.SUCCESS and self.grab_tries < 20:
+            self.grab_tries += 1
+            GLib.timeout_add(50, self.grab)
+            return False
+        self.area.grab_focus()
+        return False
+
+    def close_overlay(self):
+        if self.seat:
+            self.seat.ungrab()
+        self.destroy()
+
+    def on_press(self, _w, ev):
+        double = ev.type == Gdk.EventType._2BUTTON_PRESS
+        self.selector.press_at(ev.x + self.view.x, ev.y + self.view.y,
+                               ev.button, double)
+        return True
+
+    def on_motion(self, _w, ev):
+        cursor = self.selector.motion_at(ev.x + self.view.x,
+                                         ev.y + self.view.y)
+        gdkwin = self.area.get_window()
+        if cursor and gdkwin:
+            gdkwin.set_cursor(self.selector.cursors[cursor])
+        return True
+
+    def on_release(self, _w, ev):
+        self.selector.release(ev.button)
+        return True
+
+    def on_key(self, _w, ev):
+        self.selector.key(ev.keyval, ev.state)
+        return True
+
 
 # ---------------------------------------------------------------- tray
 
 class Tray:
-    """Tray icon: XApp.StatusIcon (Cinnamon), AppIndicator (GNOME) or
-    Gtk.StatusIcon as a last resort."""
+    """Tray icon. Same behaviour on every desktop (it is what AppIndicator,
+    used by GNOME, allows): left click opens the menu, middle click starts
+    a capture.
+
+    Backends: XApp.StatusIcon (Cinnamon), AppIndicator (GNOME with the
+    AppIndicator extension) and Gtk.StatusIcon (X11 fallback)."""
+
+    TOOLTIP = "xot: capturar región"
 
     def __init__(self, on_capture, menu):
         self.on_capture = on_capture
@@ -376,18 +518,22 @@ class Tray:
         gi.require_version("XApp", "1.0")
         from gi.repository import XApp
         desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
-        if "Cinnamon" not in desktop and "X-Cinnamon" not in desktop \
-                and not XApp.StatusIcon.any_monitors():
+        if "Cinnamon" not in desktop and not XApp.StatusIcon.any_monitors():
             return False
         icon = XApp.StatusIcon()
         icon.set_name(APP_NAME)
-        icon.set_icon_name(str(ICON_FILE))
-        icon.set_tooltip_text("xot: capturar región")
+        icon.set_icon_name(icon_ref())
+        icon.set_tooltip_text(self.TOOLTIP)
+        icon.set_primary_menu(self.menu)
         icon.set_secondary_menu(self.menu)
-        icon.connect("activate", lambda *a: self.on_capture())
+        icon.connect("activate", self._xapp_activate)
         icon.set_visible(True)
         self.impl = icon
         return True
+
+    def _xapp_activate(self, _icon, button, _time):
+        if button == 2:
+            self.on_capture()
 
     def _appindicator(self):
         try:
@@ -396,25 +542,40 @@ class Tray:
         except ValueError:
             gi.require_version("AppIndicator3", "0.1")
             from gi.repository import AppIndicator3 as AI
-        ind = AI.Indicator.new(APP_NAME, "xot",
+        ind = AI.Indicator.new(APP_NAME, ICON_NAME,
                                AI.IndicatorCategory.APPLICATION_STATUS)
-        ind.set_icon_theme_path(str(ICON_FILE.parent))
-        ind.set_icon_full("xot", "xot")
+        if LOCAL_ICON.exists():
+            ind.set_icon_theme_path(str(LOCAL_ICON_DIR))
+        ind.set_icon_full(ICON_NAME, "xot")
         ind.set_title("xot")
         ind.set_status(AI.IndicatorStatus.ACTIVE)
-        # AppIndicator always opens the menu on left click; middle click
-        # captures directly.
         ind.set_menu(self.menu)
         ind.set_secondary_activate_target(self.menu.get_children()[0])
         self.impl = ind
         return True
 
     def _gtk(self):
-        icon = Gtk.StatusIcon.new_from_file(str(ICON_FILE))
-        icon.set_tooltip_text("xot: capturar región")
-        icon.connect("activate", lambda *a: self.on_capture())
-        icon.connect("popup-menu", lambda i, b, t: self.menu.popup(
-            None, None, Gtk.StatusIcon.position_menu, i, b, t))
+        if is_wayland_session():
+            return False
+        ref = icon_ref()
+        icon = Gtk.StatusIcon.new_from_file(ref) if "/" in ref \
+            else Gtk.StatusIcon.new_from_icon_name(ref)
+        icon.set_tooltip_text(self.TOOLTIP)
+
+        def popup(i, button, time):
+            self.menu.popup(None, None, Gtk.StatusIcon.position_menu,
+                            i, button, time)
+
+        def press(i, ev):
+            if ev.button == 2:
+                self.on_capture()
+                return True
+            return False
+
+        icon.connect("activate", lambda i: popup(
+            i, 1, Gtk.get_current_event_time()))
+        icon.connect("popup-menu", popup)
+        icon.connect("button-press-event", press)
         self.impl = icon
         return True
 
@@ -426,9 +587,12 @@ class XotApp(Gtk.Application):
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.tray = None
-        self.overlay = None
+        self.busy = False
+        self.selector = None
         self.cfg = None
         self.notify = None
+        self.activated = False
+        self.last_capture = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -447,9 +611,9 @@ class XotApp(Gtk.Application):
     def do_activate(self):
         # first activation just shows the tray icon; later ones (running
         # the program again) start a capture
-        if getattr(self, "_activated", False):
+        if self.activated:
             self.start_capture()
-        self._activated = True
+        self.activated = True
 
     def build_menu(self):
         menu = Gtk.Menu()
@@ -472,46 +636,82 @@ class XotApp(Gtk.Application):
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def latest_capture(self):
+        """The last capture: the one made in this session or, after a
+        restart, the newest file in the save dir matching `filename`."""
+        if self.last_capture and self.last_capture.exists():
+            return self.last_capture
+        pattern = re.sub(r"%.", "*", self.cfg["filename"])
+        files = [f for f in self.save_dir().glob(pattern) if f.is_file()]
+        return max(files, key=lambda f: f.stat().st_mtime, default=None)
+
     def open_dir(self):
+        """Open the captures folder with the last capture selected."""
+        latest = self.latest_capture()
+        if latest:
+            try:
+                Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+                    "org.freedesktop.FileManager1",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1", "ShowItems",
+                    GLib.Variant("(ass)", ([latest.as_uri()], "")),
+                    None, Gio.DBusCallFlags.NONE, 5000, None)
+                return
+            except GLib.Error:
+                pass       # no file manager implements it: open the folder
         Gio.AppInfo.launch_default_for_uri(self.save_dir().as_uri(), None)
 
     def start_capture(self):
-        if self.overlay:
+        if self.busy:
             return
-        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
-            self.message("xot solo funciona en sesiones X11")
-            return
+        self.busy = True
         # give the tray menu time to disappear before grabbing the screen
-        self.overlay = True
         GLib.timeout_add(self.cfg.getint("delay_ms", 250), self.grab_screen)
 
     def grab_screen(self):
-        root = Gdk.get_default_root_window()
-        w, h = root.get_width(), root.get_height()
-        shot = Gdk.pixbuf_get_from_window(root, 0, 0, w, h)
-        if shot is None:
-            self.overlay = None
-            self.message("No se pudo capturar la pantalla")
-            return False
-        scale = shot.get_width() / w
-        self.overlay = SelectionOverlay(shot, scale, self.capture_done)
-        self.overlay.show_all()
+        if is_wayland_session():
+            grab_portal(self.show_selector)
+        else:
+            shot = grab_x11()
+            self.show_selector(shot, None if shot else "error de X11")
         return False
 
+    def show_selector(self, shot, error):
+        if shot is None:
+            self.busy = False
+            if error:
+                self.message("No se pudo capturar la pantalla", error)
+            return
+
+        monitors, W, H = desktop_layout()
+        self.selector = Selector(shot, W, H, self.capture_done)
+        if "WaylandDisplay" in type(Gdk.Display.get_default()).__name__:
+            windows = [OverlayWindow(self.selector, geom, monitor=i)
+                       for i, geom in monitors]
+        else:
+            windows = [OverlayWindow(self.selector, Rect(0, 0, W, H))]
+        self.selector.windows = windows
+        for w in windows:
+            w.show_all()
+            w.present()
+
     def capture_done(self, pixbuf):
-        self.overlay = None
+        self.busy = False
+        self.selector = None
         if pixbuf is None:
             return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_image(pixbuf)
+        clipboard.store()
         name = datetime.now().strftime(self.cfg["filename"])
         path = self.save_dir() / name
         try:
             pixbuf.savev(str(path), "png", [], [])
         except GLib.Error as e:
-            self.message(f"Error al guardar: {e.message}")
+            self.message("Copiada al portapapeles, pero no se pudo guardar",
+                         e.message)
             return
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clipboard.set_image(pixbuf)
-        clipboard.store()
+        self.last_capture = path
         self.message("Captura guardada y copiada al portapapeles",
                      str(path), str(path))
 
@@ -519,16 +719,39 @@ class XotApp(Gtk.Application):
         print(f"xot: {summary} {body}".strip())
         if self.notify:
             n = self.notify.Notification.new(summary, body,
-                                              icon or str(ICON_FILE))
+                                              icon or icon_ref())
             try:
                 n.show()
             except GLib.Error:
                 pass
 
 
+def detach(argv):
+    """Run again in the background, in a new session and without the
+    terminal, so the shell that launched us is released at once. Output
+    goes to a log file."""
+    log_dir = Path(GLib.get_user_cache_dir()) / "xot"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with open(os.devnull, "rb") as devnull, \
+            open(log_dir / "xot.log", "ab") as log:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--foreground",
+             *argv[1:]],
+            stdin=devnull, stdout=log, stderr=log, start_new_session=True)
+
+
 def main():
+    argv = list(sys.argv)
+    foreground = False
+    for opt in ("-f", "--foreground"):
+        while opt in argv:
+            argv.remove(opt)
+            foreground = True
+    if not foreground:
+        detach(argv)
+        return 0
     app = XotApp()
-    return app.run(sys.argv)
+    return app.run(argv)
 
 
 if __name__ == "__main__":

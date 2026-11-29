@@ -1,0 +1,15 @@
+# -*- mode: shell-script -*-
+# Project config for ian (sourced by ian).
+
+# "ian orig local" (the default here: there is no get-orig-source rule nor
+# debian/watch) packs only the files git knows. Warn about the ones it
+# would leave out, so they do not silently go missing from the package.
+function ian-orig-pre-hook() {
+    local untracked
+    untracked=$(git ls-files --others --exclude-standard -- . ':!debian')
+    if [ -n "$untracked" ]; then
+        echo "WARNING: files unknown to git, NOT included in the .orig:"
+        echo "$untracked" | sed 's/^/    /'
+        echo "    'git add' them and run 'ian build -c'"
+    fi
+}
