@@ -16,7 +16,12 @@ Depends: ${misc:Depends},
  gir1.2-gtk-3.0
 Recommends: gir1.2-xapp-1.0 | gir1.2-ayatanaappindicator3-0.1,
  gir1.2-notify-0.7,
- xdg-desktop-portal
+ xdg-desktop-portal,
+ gir1.2-gsound-1.0,
+ sound-theme-freedesktop,
+ x11-utils,
+ wmctrl,
+ libxfixes3
 Description: tray icon to capture a screen region
  xot lives in the notification area. From its menu (or with a middle click
  on the icon) the screen is frozen and a region can be selected with the
@@ -26,3 +31,6 @@ Description: tray icon to capture a screen region
  .
  Works on Cinnamon and GNOME, both on X11 and on Wayland (through
  xdg-desktop-portal).
+ .
+ On X11 it can also capture a single window, optionally resized to a fixed
+ size, with a margin around it over a plain background.
