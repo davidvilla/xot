@@ -10,12 +10,14 @@ capturar una región de la pantalla.
    - con las flechas (mover) o Mayús+flechas (redimensionar); Ctrl = pasos de 10 px.
 3. **ENTER** (o doble clic dentro) captura; **ESC** o clic derecho cancela.
 
-El **clic central** sobre el icono repite el último tipo de captura hecha
-en la sesión (región, ventana o repetir la última región). Si aún no se ha
-hecho ninguna,
-abre el menú; en GNOME (AppIndicator) no se puede abrir el menú desde la
-aplicación, así que hace una captura de región, y el menú lleva además la
-entrada «Repetir la última captura».
+El **clic central** sobre el icono repite, por omisión, el último tipo de
+captura hecha en la sesión (región, ventana o repetir la última región); en
+las preferencias se puede cambiar para que capture siempre una región o una
+ventana. En modo «último», si aún no se ha hecho ninguna captura, abre el
+menú; en GNOME (AppIndicator) no se puede abrir el menú desde la
+aplicación, así que hace una captura de región. En GNOME el menú lleva además
+una entrada con la acción del clic central («Repetir la última captura»,
+«Capturar región» o «Capturar ventana»).
 
 Al capturar suena el evento `screen-capture` del tema de sonidos del
 escritorio (con libcanberra, `gir1.2-gsound-1.0`) y la zona capturada
@@ -30,7 +32,9 @@ Otras opciones (ver «Configuración»):
   misma zona sin seleccionarla, para series de capturas idénticas.
 - **Retardo** con cuenta atrás en pantalla, para desplegar un menú antes de
   que se congele la pantalla. En la captura de ventana, la cuenta empieza
-  después de elegir la ventana.
+  después de elegir la ventana. La **rueda del ratón** sobre el icono lo
+  sube o baja de segundo en segundo (0–60) y muestra el nuevo valor en el
+  mismo recuadro de la cuenta atrás; queda guardado en la configuración.
 - **Puntero del ratón** en la captura (solo X11, extensión XFixes).
 - **Acabado**: esquinas redondeadas y sombra sobre fondo transparente.
 
@@ -89,7 +93,7 @@ En segundo plano, la salida va a `~/.cache/xot/xot.log`.
 ## Configuración
 
 «Preferencias…» en el menú (o `xot --preferences`) abre un diálogo con todas
-las opciones: carpeta y nombre de las capturas, notificación,
+las opciones: carpeta y nombre de las capturas, notificación, clic central,
 retardo, puntero, sonido, destello, acabado y, para la captura de ventana,
 tamaño fijo, posición, margen y fondo liso con su color.
 
@@ -101,7 +105,8 @@ inicio» de los escritorios).
 
 Se guardan en `~/.config/xot/config.ini` (se crea al primer arranque, todo
 comentado), que también se puede editar a mano: `save_dir`, `filename`
-(formato strftime), `notify`, `delay_ms`, `sound`, `flash`, `capture_delay`,
+(formato strftime), `notify`, `middle_click` (`last`, `region` o
+`window`), `delay_ms`, `sound`, `flash`, `capture_delay`,
 `pointer`, `rounded`, `corner_radius`, `shadow`, `window_resize`,
 `window_size` (p. ej. `1100x600`), `window_place` (`keep`, `center` o
 `fixed`), `window_x`, `window_y`, `window_margin`, `window_backdrop` y

@@ -47,6 +47,18 @@ HERE = Path(__file__).resolve().parent
 LOCAL_ICON_DIR = HERE / "data"
 LOCAL_ICON = LOCAL_ICON_DIR / f"{ICON_NAME}.svg"
 CONFIG_FILE = Path(GLib.get_user_config_dir()) / "xot" / "config.ini"
+MAX_CAPTURE_DELAY = 60       # seconds
+# note on X11-only features in a Wayland session
+NO_WAYLAND = "No disponible en Wayland"
+# middle_click values: text in the preferences, tray tooltip and the
+# AppIndicator menu entry
+MIDDLE_CLICK = {
+    "last": ("Repetir el último tipo de captura", "repite la última captura",
+             "Repetir la última captura"),
+    "region": ("Capturar región", "captura una región", "Capturar región"),
+    "window": ("Capturar ventana (solo X11)", "captura una ventana",
+               "Capturar ventana"),
+}
 LAST_REGION_FILE = Path(GLib.get_user_cache_dir()) / "xot" / "last-region"
 
 HANDLE = 8          # handle size, in logical pixels
@@ -84,6 +96,12 @@ def config_spec():
                   "Sonido de captura: el evento «screen-capture» del tema de "
                   "sonidos del escritorio (yes/no)"),
         "flash": ("yes", None, "Destello al capturar (yes/no)"),
+        "middle_click": ("last", None,
+                         "Clic central sobre el icono: region (capturar "
+                         "región), window (capturar ventana, solo X11; en "
+                         "Wayland, región) o last (repetir el último tipo de "
+                         "captura de la sesión; sin ninguna aún, abre el "
+                         "menú)"),
         "capture_delay": ("0", None,
                           "Retardo (s) antes de capturar, con cuenta atrás, "
                           "para desplegar menús o similares; 0 = ninguno"),
@@ -157,6 +175,17 @@ def load_config():
 def save_config(cfg):
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.write_text(config_text(cfg))
+
+
+def middle_click_action(cfg):
+    """middle_click setting, valid for this session: "last", "region" or
+    "window" (only X11)."""
+    action = cfg.get("middle_click", "last")
+    if action not in MIDDLE_CLICK:
+        return "last"
+    if action == "window" and is_wayland_session():
+        return "region"
+    return action
 
 
 # ---------------------------------------------------------------- autostart
@@ -620,20 +649,17 @@ def flash_screen():
         Flash(Rect(0, 0, W, H))
 
 
-class Countdown(Gtk.Window):
-    """Seconds left before a delayed capture, in a box at the bottom of
-    the monitor with the pointer. Calls on_end() once it is gone from the
-    screen, so it does not show up in the capture."""
+class SecondsBox(Gtk.Window):
+    """A number of seconds in a box at the bottom of the monitor with the
+    pointer."""
 
     SIZE = 110
-    GONE_MS = 250       # time for the compositor to drop it
 
-    def __init__(self, seconds, on_end):
+    def __init__(self, seconds):
         wayland = is_wayland_session()
         super().__init__(type=Gtk.WindowType.TOPLEVEL if wayland
                          else Gtk.WindowType.POPUP)
         self.left = seconds
-        self.on_end = on_end
         self.set_decorated(False)
         self.set_keep_above(True)
         self.set_accept_focus(False)
@@ -657,7 +683,6 @@ class Countdown(Gtk.Window):
                       wa.y + wa.height - self.SIZE - 60)
         self.update()
         self.show_all()
-        GLib.timeout_add(1000, self.tick)
 
     def update(self):
         self.label.set_markup(
@@ -675,6 +700,18 @@ class Countdown(Gtk.Window):
         cr.set_operator(cairo.OPERATOR_OVER)
         return False        # then the label is drawn
 
+
+class Countdown(SecondsBox):
+    """Seconds left before a delayed capture. Calls on_end() once it is
+    gone from the screen, so it does not show up in the capture."""
+
+    GONE_MS = 250       # time for the compositor to drop it
+
+    def __init__(self, seconds, on_end):
+        super().__init__(seconds)
+        self.on_end = on_end
+        GLib.timeout_add(1000, self.tick)
+
     def tick(self):
         self.left -= 1
         if self.left > 0:
@@ -682,6 +719,28 @@ class Countdown(Gtk.Window):
             return True
         self.destroy()
         GLib.timeout_add(self.GONE_MS, lambda: self.on_end() or False)
+        return False
+
+
+class DelayIndicator(SecondsBox):
+    """The capture delay just set (mouse wheel over the tray icon), shown
+    like the countdown for a moment."""
+
+    SHOW_MS = 1200
+
+    def __init__(self, seconds):
+        super().__init__(seconds)
+        self.timer = GLib.timeout_add(self.SHOW_MS, self.expire)
+
+    def set_seconds(self, seconds):
+        self.left = seconds
+        self.update()
+        GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(self.SHOW_MS, self.expire)
+
+    def expire(self):
+        self.timer = None
+        self.destroy()
         return False
 
 
@@ -1314,17 +1373,36 @@ class Preferences(Gtk.Dialog):
         self.add("Nombre de fichero", self.filename)
         self.notify = self.check("Mostrar una notificación tras cada captura",
                                  "notify")
+        wayland = is_wayland_session()
+        # a combo whose "window" entry is greyed out in Wayland
+        store = Gtk.ListStore(str, str, bool)
+        for key, (text, _tip, _item) in MIDDLE_CLICK.items():
+            store.append([key, text, key != "window" or not wayland])
+        self.middle_click = Gtk.ComboBox(model=store, id_column=0)
+        cell = Gtk.CellRendererText()
+        self.middle_click.pack_start(cell, True)
+        self.middle_click.add_attribute(cell, "text", 1)
+        self.middle_click.add_attribute(cell, "sensitive", 2)
+        # what it shows: in Wayland, "window" works as "region"
+        self.middle_click_shown = middle_click_action(cfg)
+        self.middle_click.set_active_id(self.middle_click_shown)
+        if wayland:
+            self.middle_click.set_tooltip_text(
+                "«Capturar ventana»: no disponible en Wayland")
+        self.add("Clic central en el icono", self.middle_click)
 
         self.section("Captura")
         self.capture_delay = self.spin(cfg.getint("capture_delay", 0),
-                                       0, 60, 1)
+                                       0, MAX_CAPTURE_DELAY, 1)
         self.capture_delay.set_tooltip_text(
             "Cuenta atrás antes de capturar, para desplegar menús; 0 = ninguna")
         self.add("Retardo (s)", self.capture_delay)
         self.pointer = self.check("Incluir el puntero del ratón (solo X11)",
                                   "pointer")
-        if is_wayland_session():
+        if wayland:
             self.pointer.set_sensitive(False)
+            self.pointer.set_tooltip_text(NO_WAYLAND)
+            self.note(NO_WAYLAND)
 
         self.section("Efectos")
         self.sound = self.check("Sonido de captura (tema de sonidos del "
@@ -1338,9 +1416,10 @@ class Preferences(Gtk.Dialog):
         self.shadow = self.check("Sombra alrededor (fondo transparente)",
                                  "shadow")
 
-        x11 = not is_wayland_session()
-        self.section("Captura de ventana" + ("" if x11 else
-                                             " (solo en X11)"))
+        self.section("Captura de ventana" + (" (solo en X11)" if wayland
+                                             else ""))
+        if wayland:
+            self.note(NO_WAYLAND)
         first = self.row
         size = parse_size(cfg["window_size"]) or (1100, 600)
         self.width = self.spin(size[0], 100, 10000, 10)
@@ -1378,10 +1457,11 @@ class Preferences(Gtk.Dialog):
         self.color = Gtk.ColorButton.new_with_rgba(rgba)
         self.backdrop = self.check("Fondo liso detrás de la ventana",
                                    "window_backdrop", self.color)
-        if not x11:
+        if wayland:
             for child in self.grid.get_children():
                 if self.grid.child_get_property(child, "top-attach") >= first:
                     child.set_sensitive(False)
+                    child.set_tooltip_text(NO_WAYLAND)
 
         self.connect("response", self.on_response)
         self.show_all()
@@ -1389,6 +1469,15 @@ class Preferences(Gtk.Dialog):
     def section(self, title):
         label = Gtk.Label(xalign=0, margin_top=12 if self.row else 0)
         label.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+        self.grid.attach(label, 0, self.row, 2, 1)
+        self.row += 1
+
+    def note(self, text):
+        """Dim explanation, under the option it refers to."""
+        label = Gtk.Label(xalign=0, margin_start=36, wrap=True,
+                          max_width_chars=50)
+        label.set_markup(f"<small>{GLib.markup_escape_text(text)}</small>")
+        label.get_style_context().add_class("dim-label")
         self.grid.attach(label, 0, self.row, 2, 1)
         self.row += 1
 
@@ -1429,6 +1518,9 @@ class Preferences(Gtk.Dialog):
             self.cfg["notify"] = yes(self.notify)
             self.cfg["sound"] = yes(self.sound)
             self.cfg["flash"] = yes(self.flash)
+            middle = self.middle_click.get_active_id() or "last"
+            if middle != self.middle_click_shown:   # keep "window" in Wayland
+                self.cfg["middle_click"] = middle
             self.cfg["capture_delay"] = str(
                 self.capture_delay.get_value_as_int())
             self.cfg["pointer"] = yes(self.pointer)
@@ -1466,21 +1558,25 @@ class Tray:
     """Tray icon. Same behaviour on every desktop (it is what AppIndicator,
     used by GNOME, allows): left click opens the menu, middle click calls
     on_middle(popup_menu), where popup_menu() opens the menu, or is None
-    if the backend cannot do it (AppIndicator).
+    if the backend cannot do it (AppIndicator). The mouse wheel calls
+    on_scroll(+1) upwards and on_scroll(-1) downwards.
 
     Backends: XApp.StatusIcon (Cinnamon), AppIndicator (GNOME with the
     AppIndicator extension) and Gtk.StatusIcon (X11 fallback)."""
 
-    TOOLTIP = "xot: clic central repite la última captura"
 
-    def __init__(self, on_middle, menu):
+    def __init__(self, on_middle, menu, on_scroll, middle):
         self.on_middle = on_middle
+        self.middle = middle        # key of MIDDLE_CLICK
+        self.item = None            # AppIndicator: entry for the middle click
+        self.on_scroll = on_scroll
         self.menu = menu
         self.press = None       # XApp: where the icon was last pressed
         self.impl = None
         for setup in (self._xapp, self._appindicator, self._gtk):
             try:
                 if setup():
+                    self.set_middle(middle)
                     return
             except (ValueError, ImportError, AttributeError):
                 continue
@@ -1495,11 +1591,13 @@ class Tray:
         icon = XApp.StatusIcon()
         icon.set_name(APP_NAME)
         icon.set_icon_name(icon_ref())
-        icon.set_tooltip_text(self.TOOLTIP)
         icon.set_primary_menu(self.menu)
         icon.set_secondary_menu(self.menu)
         icon.connect("button-press-event", self._xapp_press)
         icon.connect("activate", self._xapp_activate)
+        icon.connect("scroll-event", lambda _i, _amount, direction, _t:
+                     self._scroll(direction == XApp.ScrollDirection.UP,
+                                  direction == XApp.ScrollDirection.DOWN))
         icon.set_visible(True)
         self.impl = icon
         return True
@@ -1529,12 +1627,15 @@ class Tray:
         ind.set_title("xot")
         ind.set_status(AI.IndicatorStatus.ACTIVE)
         # the middle click can only activate an item of the menu
-        item = Gtk.MenuItem(label="Repetir la última captura")
+        item = self.item = Gtk.MenuItem()
         item.connect("activate", lambda *_: self.on_middle(None))
         item.show()
         self.menu.prepend(item)
         ind.set_menu(self.menu)
         ind.set_secondary_activate_target(item)
+        ind.connect("scroll-event", lambda _i, _delta, direction:
+                    self._scroll(direction == Gdk.ScrollDirection.UP,
+                                 direction == Gdk.ScrollDirection.DOWN))
         self.impl = ind
         return True
 
@@ -1544,7 +1645,6 @@ class Tray:
         ref = icon_ref()
         icon = Gtk.StatusIcon.new_from_file(ref) if "/" in ref \
             else Gtk.StatusIcon.new_from_icon_name(ref)
-        icon.set_tooltip_text(self.TOOLTIP)
 
         def popup(i, button, time):
             self.menu.popup(None, None, Gtk.StatusIcon.position_menu,
@@ -1560,7 +1660,27 @@ class Tray:
             i, 1, Gtk.get_current_event_time()))
         icon.connect("popup-menu", popup)
         icon.connect("button-press-event", press)
+        icon.connect("scroll-event", lambda _i, ev: self._scroll(
+            ev.direction == Gdk.ScrollDirection.UP
+            or ev.direction == Gdk.ScrollDirection.SMOOTH and ev.delta_y < 0,
+            ev.direction == Gdk.ScrollDirection.DOWN
+            or ev.direction == Gdk.ScrollDirection.SMOOTH and ev.delta_y > 0))
         self.impl = icon
+        return True
+
+    def set_middle(self, middle):
+        """Describe what the middle click does (middle_click setting)."""
+        self.middle = middle
+        _text, tip, label = MIDDLE_CLICK[middle]
+        if self.item:
+            self.item.set_label(label)
+        else:
+            self.impl.set_tooltip_text(
+                f"xot: clic central {tip}; la rueda cambia el retardo")
+
+    def _scroll(self, up, down):
+        if up or down:
+            self.on_scroll(1 if up else -1)
         return True
 
 
@@ -1582,6 +1702,7 @@ class XotApp(Gtk.Application):
         self.start_actions = []
         self.sound = None
         self.preferences = None
+        self.delay_indicator = None
         self.pending_action = None      # kind of the capture in progress
         self.last_action = None         # kind of the last one, this session
         for long, short, action, text in CLI_ACTIONS:
@@ -1617,7 +1738,8 @@ class XotApp(Gtk.Application):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda *_, cb=cb: cb())
             self.add_action(action)
-        self.tray = Tray(self.middle_click, self.build_menu())
+        self.tray = Tray(self.middle_click, self.build_menu(),
+                         self.change_delay, middle_click_action(self.cfg))
         self.hold()
 
     def do_activate(self):
@@ -1647,6 +1769,8 @@ class XotApp(Gtk.Application):
             self.sound = self.sound or Sound()
         else:
             self.sound = None
+        if self.tray and self.tray.impl:
+            self.tray.set_middle(middle_click_action(self.cfg))
 
     def show_preferences(self):
         if self.preferences:
@@ -1661,12 +1785,13 @@ class XotApp(Gtk.Application):
 
     def build_menu(self):
         menu = Gtk.Menu()
+        wayland = is_wayland_session()
         entries = [("Capturar región", lambda *_: self.start_capture()),
                    ("Repetir la última región",
-                    lambda *_: self.start_repeat())]
-        if not is_wayland_session():
-            entries.append(("Capturar ventana",
-                            lambda *_: self.start_window_capture()))
+                    lambda *_: self.start_repeat()),
+                   ("Capturar ventana (solo X11)" if wayland
+                    else "Capturar ventana",
+                    lambda *_: self.start_window_capture())]
         entries += [
             ("Abrir carpeta de capturas", lambda *_: self.open_dir()),
             ("Preferencias…", lambda *_: self.show_preferences()),
@@ -1678,6 +1803,9 @@ class XotApp(Gtk.Application):
                 else Gtk.MenuItem(label=label)
             if cb:
                 item.connect("activate", cb)
+            if wayland and cb and label.startswith("Capturar ventana"):
+                item.set_sensitive(False)
+                item.set_tooltip_text(NO_WAYLAND)
             menu.append(item)
         menu.show_all()
         return menu
@@ -1715,6 +1843,20 @@ class XotApp(Gtk.Application):
                 pass       # no file manager implements it: open the folder
         Gio.AppInfo.launch_default_for_uri(self.save_dir().as_uri(), None)
 
+    def change_delay(self, step):
+        """Raise or lower capture_delay by step seconds (mouse wheel over
+        the tray icon), save it and show the new value."""
+        seconds = min(max(self.cfg.getint("capture_delay", 0) + step, 0),
+                      MAX_CAPTURE_DELAY)
+        self.cfg["capture_delay"] = str(seconds)
+        save_config(self.cfg)
+        if self.preferences:
+            self.preferences.capture_delay.set_value(seconds)
+        if self.delay_indicator and self.delay_indicator.timer:
+            self.delay_indicator.set_seconds(seconds)
+        else:
+            self.delay_indicator = DelayIndicator(seconds)
+
     def after_delay(self, then):
         """Run then() once the tray menu is gone (delay_ms) and after the
         countdown of capture_delay, if any."""
@@ -1736,12 +1878,14 @@ class XotApp(Gtk.Application):
             then(shot, None if shot else "error de X11")
 
     def middle_click(self, popup_menu):
-        """Middle click on the tray icon: repeat the last kind of capture
-        made in this session; with none yet, open the menu (or capture a
-        region)."""
-        start = {"region": self.start_capture,
-                 "window": self.start_window_capture,
-                 "repeat": self.start_repeat}.get(self.last_action)
+        """Middle click on the tray icon, as middle_click says: capture a
+        region or a window, or repeat the last kind of capture made in this
+        session; with none yet, open the menu (or capture a region)."""
+        starts = {"region": self.start_capture,
+                  "window": self.start_window_capture,
+                  "repeat": self.start_repeat}
+        action = middle_click_action(self.cfg)
+        start = starts.get(self.last_action if action == "last" else action)
         if start:
             start()
         elif popup_menu:
@@ -1802,7 +1946,8 @@ class XotApp(Gtk.Application):
         if self.busy:
             return
         if is_wayland_session():
-            self.message("La captura de ventana solo funciona en X11")
+            self.message("La captura de ventana no está disponible en "
+                         "Wayland")
             return
         self.busy = True
         self.pending_action = "window"
